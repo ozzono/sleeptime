@@ -1,6 +1,7 @@
 package main
 
 import (
+	"flag"
 	"fmt"
 	"io"
 	"log"
@@ -9,6 +10,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"syscall"
 	"time"
 )
@@ -18,19 +20,19 @@ const (
 )
 
 var (
-	pidFile string
-	logFile string
+	pidFile    string
+	logFile    string
+	ignoreLock bool
 )
 
 func init() {
-	// Use XDG runtime dir or /tmp for pid file
+	flag.BoolVar(&ignoreLock, "ignore-lock", false, "ignore locked screen when triggering the alarm")
 	runtimeDir := os.Getenv("XDG_RUNTIME_DIR")
 	if runtimeDir == "" {
 		runtimeDir = "/tmp"
 	}
 	pidFile = filepath.Join(runtimeDir, appName+".pid")
 
-	// Use XDG state dir or ~/.local/state for logs
 	stateDir := os.Getenv("XDG_STATE_HOME")
 	if stateDir == "" {
 		home, _ := os.UserHomeDir()
@@ -42,6 +44,8 @@ func init() {
 }
 
 func main() {
+	flag.Parse()
+
 	if len(os.Args) < 2 {
 		printUsage()
 		os.Exit(1)
@@ -59,7 +63,6 @@ func main() {
 	case "trigger":
 		triggerAlarm()
 	case "run":
-		// Internal command - runs the actual daemon logic
 		runDaemon()
 	default:
 		printUsage()
@@ -77,22 +80,33 @@ func printUsage() {
 	fmt.Println("  trigger - Trigger alarm now (for testing)")
 }
 
+func logRuntime(level, message string) {
+	timestamp := time.Now().Format("2006-01-02 15:04:05")
+	fmt.Printf("[%s] [%s] %s\n", timestamp, level, message)
+}
+
 func triggerAlarm() {
+	if !ignoreLock && isScreenLocked() {
+		fmt.Println("Screen is locked. Alarm not triggered.")
+		logRuntime("WARN", "Screen is locked. Alarm not triggered.")
+		return
+	}
+
+	fmt.Println("Alarm triggered manually")
+	logRuntime("SUCCESS", "Alarm triggered manually")
 	notify("Alarm triggered manually")
 }
 
 func startDaemon() {
-	// Check if already running
 	if pid := readPID(); pid != 0 {
 		if processExists(pid) {
 			fmt.Printf("Daemon already running (PID: %d)\n", pid)
+			logRuntime("INFO", fmt.Sprintf("Daemon already running (PID: %d)", pid))
 			return
 		}
-		// Stale PID file, remove it
 		os.Remove(pidFile)
 	}
 
-	// Start the daemon as a background process
 	executable, err := os.Executable()
 	if err != nil {
 		log.Fatalf("Failed to get executable path: %v", err)
@@ -103,7 +117,7 @@ func startDaemon() {
 	cmd.Stderr = nil
 	cmd.Stdin = nil
 	cmd.SysProcAttr = &syscall.SysProcAttr{
-		Setsid: true, // Create new session
+		Setsid: true,
 	}
 
 	if err := cmd.Start(); err != nil {
@@ -111,6 +125,7 @@ func startDaemon() {
 	}
 
 	fmt.Printf("Daemon started (PID: %d)\n", cmd.Process.Pid)
+	logRuntime("SUCCESS", fmt.Sprintf("Daemon started (PID: %d)", cmd.Process.Pid))
 	fmt.Printf("Logs: %s\n", logFile)
 }
 
@@ -118,35 +133,38 @@ func stopDaemon() {
 	pid := readPID()
 	if pid == 0 {
 		fmt.Println("Daemon is not running")
+		logRuntime("INFO", "Daemon is not running")
 		return
 	}
 
 	process, err := os.FindProcess(pid)
 	if err != nil {
 		fmt.Println("Daemon is not running")
+		logRuntime("INFO", "Daemon is not running")
 		os.Remove(pidFile)
 		return
 	}
 
 	if err := process.Signal(syscall.SIGTERM); err != nil {
 		fmt.Printf("Failed to stop daemon: %v\n", err)
+		logRuntime("ERROR", fmt.Sprintf("Failed to stop daemon: %v", err))
 		return
 	}
 
-	// Wait for process to exit
 	for i := 0; i < 10; i++ {
 		if !processExists(pid) {
 			fmt.Println("Daemon stopped")
+			logRuntime("SUCCESS", "Daemon stopped")
 			os.Remove(pidFile)
 			return
 		}
 		time.Sleep(100 * time.Millisecond)
 	}
 
-	// Force kill if still running
 	process.Signal(syscall.SIGKILL)
 	os.Remove(pidFile)
 	fmt.Println("Daemon stopped (forced)")
+	logRuntime("WARN", "Daemon stopped (forced)")
 }
 
 func statusDaemon() {
@@ -175,7 +193,6 @@ func showLogs() {
 	}
 	defer file.Close()
 
-	// Show last 50 lines
 	content, _ := io.ReadAll(file)
 	lines := splitLines(string(content))
 	start := 0
@@ -205,7 +222,6 @@ func splitLines(s string) []string {
 }
 
 func runDaemon() {
-	// Set up logging to file
 	logF, err := os.OpenFile(logFile, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0644)
 	if err != nil {
 		log.Fatalf("Failed to open log file: %v", err)
@@ -214,7 +230,6 @@ func runDaemon() {
 	log.SetOutput(logF)
 	log.SetFlags(log.LstdFlags)
 
-	// Write PID file
 	if err := os.WriteFile(pidFile, []byte(strconv.Itoa(os.Getpid())), 0644); err != nil {
 		log.Fatalf("Failed to write PID file: %v", err)
 	}
@@ -222,18 +237,14 @@ func runDaemon() {
 
 	log.Println("Daemon started")
 
-	// Set up signal handling
 	sigChan := make(chan os.Signal, 1)
 	signal.Notify(sigChan, syscall.SIGTERM, syscall.SIGINT)
 
-	// Create ticker for checking time every minute
 	ticker := time.NewTicker(1 * time.Minute)
 	defer ticker.Stop()
 
-	// Track last notification time to avoid duplicate notifications
 	var lastNotification time.Time
 
-	// Check immediately on start
 	checkAndNotify(&lastNotification)
 
 	for {
@@ -247,31 +258,41 @@ func runDaemon() {
 	}
 }
 
+func isScreenLocked() bool {
+	cmd := exec.Command("gdbus", "call", "--session", "--dest", "org.gnome.ScreenSaver", "--object-path", "/org/gnome/ScreenSaver", "--method", "org.gnome.ScreenSaver.GetActive")
+	output, err := cmd.Output()
+	if err != nil {
+		logRuntime("ERROR", fmt.Sprintf("Failed to check screen lock status via GNOME: %v", err))
+		return false
+	}
+
+	logRuntime("INFO", fmt.Sprintf("Screen lock status output (GNOME): %s", strings.TrimSpace(string(output))))
+	return strings.Contains(string(output), "true")
+}
+
 func checkAndNotify(lastNotification *time.Time) {
+	if isScreenLocked() {
+		logRuntime("INFO", "Screen is locked. Notification will not be displayed.")
+		return
+	}
+
 	now := time.Now()
 	hour := now.Hour()
 	minute := now.Minute()
 
 	var interval int // interval in minutes, 0 means no notification
 
-	// Determine notification interval based on time
 	switch {
 	case hour >= 1 && hour < 22:
-		// Between 1:00 AM and 22:00 - no notifications (daytime)
 		interval = 0
 	case hour == 22 || hour == 23:
-		// 22:00-23:59 - every 30 minutes
 		interval = 30
 	case hour == 0:
-		// 00:00-00:59 - every 15 minutes
 		interval = 15
 	case hour >= 1 || hour < 1:
-		// After 1:00 AM - every 5 minutes (but this won't trigger due to first case)
-		// This handles the edge case of exactly 1:00 AM
 		interval = 0
 	}
 
-	// Special case: exactly 22:00 - first notification
 	if hour == 22 && minute == 0 {
 		if time.Since(*lastNotification) >= 1*time.Minute {
 			notify("Time to prepare for bed! It's 22:00")
@@ -284,7 +305,6 @@ func checkAndNotify(lastNotification *time.Time) {
 		return
 	}
 
-	// Check if we should notify based on interval
 	if minute%interval == 0 {
 		if time.Since(*lastNotification) >= time.Duration(interval-1)*time.Minute {
 			msg := formatMessage(hour, minute)
@@ -310,19 +330,15 @@ func formatMessage(hour, minute int) string {
 }
 
 func notify(message string) {
-	// Prepend current time to message
 	timeStr := time.Now().Format("15:04")
 	fullMessage := fmt.Sprintf("[%s] %s", timeStr, message)
 
 	log.Printf("NOTIFY: %s", fullMessage)
 
-	// Desktop notification
 	exec.Command("notify-send", "-u", "critical", appName, fullMessage).Run()
 
-	// Red screen flash using X11 (runs in parallel with sound)
 	go flashRedScreen(500 * time.Millisecond)
 
-	// Play sound (1 second max) - run synchronously so we don't exit early
 	cmd := exec.Command("ffplay", "-nodisp", "-autoexit", "-t", "1", "-loglevel", "quiet", "/usr/share/sounds/freedesktop/stereo/alarm-clock-elapsed.oga")
 	cmd.Run()
 }
@@ -344,7 +360,6 @@ func processExists(pid int) bool {
 	if err != nil {
 		return false
 	}
-	// On Unix, FindProcess always succeeds, so we need to send signal 0
 	err = process.Signal(syscall.Signal(0))
 	return err == nil
 }
